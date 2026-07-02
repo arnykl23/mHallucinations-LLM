@@ -1,1 +1,27 @@
 requirements.txt
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Translation tokenizer model (downloaded from Meta's NLLB release)
+flores200_sacrebleu_tokenizer_spm.model
+
+# Translation script outputs / checkpoints
+temp_*_*.json
+temp_*_*.jsonl
+translated_*.json
+
+# Derived / regenerable pipeline artifacts (see paths.py) -- ignore contents,
+# keep the directory documented. (Can't negate under a fully-excluded dir, so
+# exclude children only.)
+/artifacts/*
+!/artifacts/README.md
+
+# Derived chat-format eval outputs (regenerate via datasets/.../csv_to_json.py)
+datasets/hallucination_evaluation/*/chat_format_*.json
+
+.claude

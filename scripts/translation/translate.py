@@ -1,40 +1,29 @@
 import json
+import re
 from nltk.tokenize import sent_tokenize
 import argparse
 from tqdm import tqdm
 import os
+import sys
+from pathlib import Path
 import ctranslate2
 import sentencepiece as spm
+from huggingface_hub import snapshot_download
 
-# Define tag replacements with unique identifiers and special characters
-TAG_MAP = {
-    '<subjective>': '__TAG_SUBJECTIVE_START__',
-    '</subjective>': '__TAG_SUBJECTIVE_END__',
-    '<invented>': '__TAG_INVENTED_START__',
-    '</invented>': '__TAG_INVENTED_END__',
-    '<unverifiable>': '__TAG_UNVERIFIABLE_START__',
-    '</unverifiable>': '__TAG_UNVERIFIABLE_END__',
-    '<entity>': '__TAG_ENTITY_START__',
-    '</entity>': '__TAG_ENTITY_END__',
-    '<relation>': '__TAG_RELATION_START__',
-    '</relation>': '__TAG_RELATION_END__',
-    '<contradictory>': '__TAG_CONTRADICTORY_START__',
-    '</contradictory>': '__TAG_CONTRADICTORY_END__',
-    '<delete>': '__TAG_DELETE_START__',
-    '</delete>': '__TAG_DELETE_END__',
-    '<mark>': '__TAG_MARK_START__',
-    '</mark>': '__TAG_MARK_END__'
-}
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from paths import DATA, TRANSLATION
 
-def replace_tags_with_delimiters(text):
-    for tag, delimiter in TAG_MAP.items():
-        text = text.replace(tag, delimiter)
-    return text
+# FAVA hallucination-span tags. We split content on these and translate ONLY the
+# text between them, keeping the tags verbatim -- the tags NEVER enter the NMT
+# model. The previous approach swapped tags for ASCII placeholders and fed those
+# through NLLB, which fragmented/dropped them; the exact-match revert then failed
+# silently, losing ~73% of the Chinese labels. Keeping tags out of the model
+# guarantees 100% tag survival and balanced open/close pairs.
+_TAG_NAMES = ['subjective', 'invented', 'unverifiable', 'entity',
+              'relation', 'contradictory', 'delete', 'mark']
+TAG_RE = re.compile(r'(</?(?:' + '|'.join(_TAG_NAMES) + r')>)')
 
-def revert_delimiters_to_tags(text):
-    for tag, delimiter in TAG_MAP.items():
-        text = text.replace(delimiter, tag)
-    return text
+print(ctranslate2.__version__)
 
 def tokenize_paragraphs(text):
     return sent_tokenize(text)
@@ -51,7 +40,7 @@ def run_inference_batch(translator, sp_processor, sentences, src_lang, tgt_lang,
         translations_subworded = translator.translate_batch(
             source_sents_subworded, 
             batch_type="tokens", 
-            max_batch_size=2024, 
+            max_batch_size=4096, 
             beam_size=4, 
             target_prefix=target_prefix
         )
@@ -64,11 +53,29 @@ def run_inference_batch(translator, sp_processor, sentences, src_lang, tgt_lang,
     
     return ' '.join(translated_texts)
 
+def translate_text_block(text, translator, sp_processor, src_lang, tgt_lang):
+    """Translate a tag-free text block, preserving surrounding whitespace so tags
+    stay correctly spaced against their neighbouring words after reassembly."""
+    if not text.strip():
+        return text  # whitespace-only / empty segment (e.g. between adjacent tags)
+    lead = text[:len(text) - len(text.lstrip())]
+    trail = text[len(text.rstrip()):]
+    sentences = tokenize_paragraphs(text.strip())
+    translated = run_inference_batch(translator, sp_processor, sentences, src_lang, tgt_lang)
+    return lead + translated + trail
+
 def translate_content(content, translator, sp_processor, src_lang, tgt_lang):
-    content_with_delimiters = replace_tags_with_delimiters(content)
-    sentences = tokenize_paragraphs(content_with_delimiters)
-    translated_text = run_inference_batch(translator, sp_processor, sentences, src_lang, tgt_lang)
-    return revert_delimiters_to_tags(translated_text)
+    # Split on hallucination tags, keeping them as verbatim separators. re.split with
+    # a capturing group yields [text, tag, text, tag, ...] with tags at odd indices.
+    # Only the text segments are translated; tags pass through untouched.
+    parts = TAG_RE.split(content)
+    out = []
+    for i, part in enumerate(parts):
+        if i % 2 == 1:
+            out.append(part)  # a tag -> keep exactly
+        else:
+            out.append(translate_text_block(part, translator, sp_processor, src_lang, tgt_lang))
+    return ''.join(out)
 
 def translate_json_data(data, translator, sp_processor, src_lang, tgt_lang, temp_file_path):
     user_contents = []
@@ -89,19 +96,19 @@ def translate_json_data(data, translator, sp_processor, src_lang, tgt_lang, temp
     translated_user_contents = []
     translated_assistant_contents = []
 
+    init_checkpoints(temp_file_path)
+
     print("Translating user messages...")
-    for idx, content in enumerate(tqdm(user_contents)):
-        translated_user_contents.append(translate_content(content, translator, sp_processor, src_lang, tgt_lang))
-        if (idx + 1) % 50 == 0:
-            save_intermediate_results(temp_file_path, translated_user_contents, translated_assistant_contents, 'user')
+    for content in tqdm(user_contents):
+        translated = translate_content(content, translator, sp_processor, src_lang, tgt_lang)
+        translated_user_contents.append(translated)
+        append_checkpoint(temp_file_path, 'user', translated)
 
     print("Translating assistant messages...")
-    for idx, content in enumerate(tqdm(assistant_contents)):
-        translated_assistant_contents.append(translate_content(content, translator, sp_processor, src_lang, tgt_lang))
-        if (idx + 1) % 50 == 0:
-            save_intermediate_results(temp_file_path, translated_user_contents, translated_assistant_contents, 'assistant')
-
-    save_intermediate_results(temp_file_path, translated_user_contents, translated_assistant_contents, 'final')
+    for content in tqdm(assistant_contents):
+        translated = translate_content(content, translator, sp_processor, src_lang, tgt_lang)
+        translated_assistant_contents.append(translated)
+        append_checkpoint(temp_file_path, 'assistant', translated)
 
     translated_data = []
     user_idx = 0
@@ -124,38 +131,43 @@ def translate_json_data(data, translator, sp_processor, src_lang, tgt_lang, temp
 
     return translated_data
 
-def save_intermediate_results(temp_file_path, user_contents, assistant_contents, role):
-    temp_data = {
-        'user_contents': user_contents,
-        'assistant_contents': assistant_contents
-    }
-    temp_role_file_path = f"{temp_file_path}_{role}.json"
-    with open(temp_role_file_path, 'w', encoding='utf-8') as file:
-        json.dump(temp_data, file, ensure_ascii=False, indent=4)
-    print(f"Intermediate results saved to {temp_role_file_path}")
+def init_checkpoints(temp_file_path):
+    # Truncate the checkpoint logs so a fresh run doesn't append to old output.
+    for role in ('user', 'assistant'):
+        open(f"{temp_file_path}_{role}.jsonl", 'w', encoding='utf-8').close()
+
+def append_checkpoint(temp_file_path, role, content):
+    # One translated message per line. Appending keeps this O(1) per item instead
+    # of rewriting the whole growing list on every checkpoint.
+    with open(f"{temp_file_path}_{role}.jsonl", 'a', encoding='utf-8') as file:
+        file.write(json.dumps(content, ensure_ascii=False) + '\n')
 
 def process_files(file_list, src_lang, tgt_lang):
     # Load CTranslate2 model and SentencePiece processor
     print('Loading CTranslate2 model and SentencePiece processor.')
-    ct_model_path = "nllb-200-1.3B-int8"
-    sp_model_path = "flores200_sacrebleu_tokenizer_spm.model"
+    ct_model_name = "arrayiterator/nllb-200-distilled-1.3B-ct2-int8"
+    ct_model_path = snapshot_download(repo_id=ct_model_name)
+    sp_model_name = "flores200_sacrebleu_tokenizer_spm.model"
 
-    translator = ctranslate2.Translator(ct_model_path, device="cuda")
+    translator = ctranslate2.Translator(ct_model_path, device="cuda", compute_type="float32")
     sp_processor = spm.SentencePieceProcessor()
-    sp_processor.load(sp_model_path)
+    sp_processor.load(sp_model_name)
 
     # Translate each file
     for file_path in file_list:
         print(f"\nTranslating file: {file_path}")
-        temp_file_path = f'temp_{tgt_lang}_{os.path.basename(file_path)}'
+        base_name = os.path.basename(file_path)
+        temp_file_path = str(TRANSLATION / f'temp_{tgt_lang}_{base_name}')
         with open(file_path, 'r', encoding='utf-8') as file:
             data = json.load(file)
         if 'test' in file_path:
             data = data[:300]
-        
+        elif 'train' in file_path:
+            data = data[:10000]
+
         translated_data = translate_json_data(data, translator, sp_processor, src_lang, tgt_lang, temp_file_path)
 
-        output_file_path = f'translated_{tgt_lang}_{file_path}'
+        output_file_path = str(TRANSLATION / f'translated_{tgt_lang}_{base_name}')
         with open(output_file_path, 'w', encoding='utf-8') as file:
             json.dump(translated_data, file, ensure_ascii=False, indent=4)
 
@@ -187,5 +199,8 @@ if __name__ == "__main__":
 
     language = language_map[args.target_lang.lower()]
     
-    files_to_process = ['test_dataset_detection.json', 'train_dataset_detection.json']
+    files_to_process = [
+        str(DATA / 'hallucination_detection' / 'test_dataset_detection.json'),
+        str(DATA / 'hallucination_detection' / 'train_dataset_detection.json'),
+    ]
     process_files(files_to_process, 'eng_Latn', language)
